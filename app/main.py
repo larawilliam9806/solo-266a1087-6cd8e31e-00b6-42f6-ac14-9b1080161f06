@@ -93,12 +93,15 @@ def root() -> dict[str, Any]:
             "create_assessment": "POST /assessments",
             "get_assessment": "GET /assessments/{id}?live=true",
             "recheck": "POST /assessments/{id}/recheck",
+            "download_deleted_log": "GET /assessments/{id}/download?file_key={device}:{inode}&byte_range=bytes=0-",
+            "list_downloads": "GET /assessments/{id}/downloads",
             "list_assessments": "GET /assessments",
         },
         "notes": [
             "Allocated bytes are st_blocks * 512, not logical st_size.",
             "A device:inode is counted once even when multiple PIDs hold it.",
             "If all holders cannot be enumerated, status is unable_to_confirm.",
+            "Downloads stream with pread, are bounded by the size at open time, and release the FD on completion, error, or disconnect.",
         ],
     }
 
@@ -169,6 +172,75 @@ async def evaluate_alias(request: Request) -> dict[str, Any]:
 @app.get("/api/v1/assessments/{assessment_id}")
 def get_assessment(assessment_id: str, live: bool = True) -> dict[str, Any]:
     return service.get_record(assessment_id, live_check=live)
+
+
+async def _download_response(request: Request, assessment_id: str | None = None) -> Any:
+    payload: Any = {}
+    if request.method == "POST":
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+    params = service.parse_download_request(assessment_id, payload, request.query_params)
+    byte_range = params["byte_range"]
+    if byte_range is None:
+        # Standard HTTP Range is accepted as a fallback, so an operator can
+        # resume with curl -r without rebuilding the request body.
+        byte_range = request.headers.get("range")
+
+    return service.start_download(
+        params["assessment_id"],
+        file_identifier=params["file_identifier"],
+        byte_range=byte_range,
+    )
+
+
+@app.get("/assessments/{assessment_id}/download")
+@app.get("/assessment/{assessment_id}/download")
+@app.get("/api/assessments/{assessment_id}/download")
+@app.get("/api/assessment/{assessment_id}/download")
+@app.get("/api/v1/assessments/{assessment_id}/download")
+async def download_deleted_log(assessment_id: str, request: Request) -> Any:
+    return await _download_response(request, assessment_id)
+
+
+@app.post("/assessments/{assessment_id}/download")
+@app.post("/assessment/{assessment_id}/download")
+@app.post("/api/assessments/{assessment_id}/download")
+@app.post("/api/assessment/{assessment_id}/download")
+@app.post("/api/v1/assessments/{assessment_id}/download")
+async def download_deleted_log_post(assessment_id: str, request: Request) -> Any:
+    return await _download_response(request, assessment_id)
+
+
+@app.api_route("/download", methods=["GET", "POST"])
+@app.api_route("/api/download", methods=["GET", "POST"])
+@app.api_route("/api/v1/download", methods=["GET", "POST"])
+async def download_deleted_log_by_body(request: Request) -> Any:
+    # Assessment id supplied in the body/query instead of the path.
+    return await _download_response(request, None)
+
+
+@app.get("/assessments/{assessment_id}/downloads")
+@app.get("/assessment/{assessment_id}/downloads")
+@app.get("/api/assessments/{assessment_id}/downloads")
+@app.get("/api/v1/assessments/{assessment_id}/downloads")
+def list_assessment_downloads(assessment_id: str) -> dict[str, Any]:
+    return service.list_download_sessions(assessment_id)
+
+
+@app.get("/downloads")
+@app.get("/api/downloads")
+@app.get("/api/v1/downloads")
+def list_downloads() -> dict[str, Any]:
+    return service.list_download_sessions()
+
+
+@app.get("/downloads/{session_id}")
+@app.get("/api/downloads/{session_id}")
+@app.get("/api/v1/downloads/{session_id}")
+def get_download(session_id: str) -> dict[str, Any]:
+    return service.get_download_session(session_id)
 
 
 @app.post("/assessments/{assessment_id}/recheck")

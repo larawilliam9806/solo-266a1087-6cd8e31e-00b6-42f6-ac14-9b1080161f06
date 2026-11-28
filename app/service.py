@@ -6,25 +6,49 @@ import os
 import threading
 import uuid
 from typing import Any
+from urllib.parse import quote
 
+from .downloads import (
+    DownloadManager,
+    DownloadStreamingResponse,
+    content_disposition,
+    open_verified_source,
+    parse_byte_range,
+    resolve_byte_range,
+)
+from .errors import AssessmentError
 from .procfs import iso_now, read_boot_id, read_pid_identity, scan_deleted_regular_files
 
 
-class AssessmentError(Exception):
-    def __init__(self, status_code: int, code: str, message: str, details: dict[str, Any] | None = None):
-        super().__init__(message)
-        self.status_code = status_code
-        self.code = code
-        self.message = message
-        self.details = details or {}
-
-
 class DiskReclamationService:
-    def __init__(self, proc_root: str | None = None) -> None:
+    def __init__(
+        self,
+        proc_root: str | None = None,
+        download_manager: DownloadManager | None = None,
+    ) -> None:
         self.proc_root = proc_root or os.environ.get("PROC_ROOT", "/proc")
         self._lock = threading.RLock()
         self._records: dict[str, dict[str, Any]] = {}
         self._snapshots: dict[str, dict[str, Any]] = {}
+        if download_manager is None:
+            raw_chunk = os.environ.get("DOWNLOAD_CHUNK_SIZE", "").strip()
+            try:
+                chunk_size = int(raw_chunk) if raw_chunk else 64 * 1024
+            except ValueError:
+                chunk_size = 64 * 1024
+            download_manager = DownloadManager(chunk_size=chunk_size)
+        self.downloads = download_manager
+
+    def _ignored_scan_pids(self) -> set[int]:
+        """Exclude this API process from holder enumeration.
+
+        Download sessions hold read-only descriptors on the very files being
+        assessed.  Those descriptors are service bookkeeping: counting them
+        would invent "new holders" and invalidate estimates that the download
+        itself must not change.
+        """
+        return {os.getpid()}
+
 
     # ------------------------------------------------------------------
     # Request/response helpers
@@ -239,6 +263,8 @@ class DiskReclamationService:
         file_record: dict[str, Any],
         restart_set: set[int],
         scan_complete: bool,
+        *,
+        download_held: bool = False,
     ) -> dict[str, Any]:
         holder_pids = list(file_record.get("holder_pids", []))
         holder_set = set(holder_pids)
@@ -255,12 +281,15 @@ class DiskReclamationService:
             not_counted_reasons.append("allocation_changed_during_scan")
         if not scan_complete:
             not_counted_reasons.append("holder_enumeration_incomplete")
+        if download_held:
+            not_counted_reasons.append("held_by_download_session")
 
         releasable = (
             scan_complete
             and allocation_consistent
             and observed_all_planned
             and file_record.get("nlink", 0) == 0
+            and not download_held
         )
 
         assessed = dict(file_record)
@@ -279,15 +308,57 @@ class DiskReclamationService:
                 "outside_holders": [
                     holder for holder in file_record.get("holders", []) if holder["pid"] in outside_pids
                 ],
+                "held_by_download_session": download_held,
+                "download_held": download_held,
                 "releasable_if_listed_pids_restart": releasable,
                 "counted_in_estimate": releasable,
                 "not_counted_reasons": not_counted_reasons,
                 "reclaimable_bytes_if_all_holders_restart": file_record["allocated_bytes"]
-                if observed_all_planned and allocation_consistent
+                if observed_all_planned and allocation_consistent and not download_held
                 else 0,
             }
         )
         return assessed
+
+    def _download_held_items(
+        self,
+        relevant_keys: set[str],
+        scanned_by_key: dict[str, dict[str, Any]] | None = None,
+        groups: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Describe logs pinned open by this service's download sessions.
+
+        These are reported separately from ordinary holders and are always
+        excluded from the estimated reclaimable amount: even after every
+        application holder exits, the download descriptor keeps the inode
+        allocated until the download finishes or is aborted.
+        """
+        scanned_by_key = scanned_by_key or {}
+        items: list[dict[str, Any]] = []
+        for group in groups if groups is not None else self.downloads.active_groups():
+            if group["file_key"] not in relevant_keys:
+                continue
+            item = dict(group)
+            scanned = scanned_by_key.get(group["file_key"])
+            if scanned is not None:
+                item["allocated_bytes"] = scanned["allocated_bytes"]
+                item["allocated_blocks_512"] = scanned["allocated_blocks_512"]
+                item["display_path"] = scanned["display_path"]
+                item["application_holder_pids"] = list(scanned.get("holder_pids", []))
+            else:
+                session = item["sessions"][0] if item.get("sessions") else {}
+                item["allocated_bytes"] = session.get("allocated_bytes_at_open", 0)
+                item["allocated_blocks_512"] = session.get("allocated_blocks_512_at_open", 0)
+                item["application_holder_pids"] = []
+                item["message"] = (
+                    "该日志当前只由下载会话持有，原应用持有者已退出；"
+                    "句柄关闭前磁盘空间不会释放，暂不计入可回收量。"
+                )
+            item["reclaim_bytes"] = 0
+            item["counted_in_estimate"] = False
+            items.append(item)
+        items.sort(key=lambda item: (item["display_path"], item["file_key"]))
+        return items
 
     def _build_view(
         self,
@@ -295,11 +366,43 @@ class DiskReclamationService:
         restart_pids: list[int],
         *,
         log_only: bool,
+        extra_relevant_file_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         restart_set = set(restart_pids)
         selected = self._select_files(scan, log_only=log_only)
-        assessed_files = [self._assess_file(file_record, restart_set, scan["complete"]) for file_record in selected]
+        download_held_keys = self.downloads.active_file_keys()
+        assessed_files = [
+            self._assess_file(
+                file_record,
+                restart_set,
+                scan["complete"],
+                download_held=file_record["file_key"] in download_held_keys,
+            )
+            for file_record in selected
+        ]
         assessed_files.sort(key=lambda item: (item["display_path"], item["file_key"]))
+
+        # Logs currently pinned open by a download session are listed
+        # separately.  This includes files whose last application holder has
+        # already exited: the download descriptor itself keeps the inode
+        # allocated, so the space is not actually reclaimable yet.
+        relevant_download_keys = set(extra_relevant_file_keys or set())
+        relevant_download_keys.update(file_record["file_key"] for file_record in selected)
+        mountpoint = scan.get("mountpoint")
+        mount_abs = os.path.abspath(mountpoint) if mountpoint else None
+        active_groups = self.downloads.active_groups()
+        for group in active_groups:
+            display_path = group.get("display_path") or ""
+            if mount_abs:
+                try:
+                    if os.path.commonpath([os.path.abspath(display_path), mount_abs]) == mount_abs:
+                        relevant_download_keys.add(group["file_key"])
+                except ValueError:
+                    pass
+        scanned_by_key = {file_record["file_key"]: file_record for file_record in assessed_files}
+        download_held_files = self._download_held_items(
+            relevant_download_keys, scanned_by_key, active_groups
+        )
 
         outside_holders: list[dict[str, Any]] = []
         for file_record in assessed_files:
@@ -323,6 +426,8 @@ class DiskReclamationService:
 
         return {
             "files": assessed_files,
+            "download_held_files": download_held_files,
+            "download_held_file_count": len(download_held_files),
             "outside_holders": outside_holders,
             "estimated_reclaim_bytes": total_bytes,
             "estimated_reclaim_blocks_512": total_blocks,
@@ -353,7 +458,9 @@ class DiskReclamationService:
         log_only = bool(params["log_only"])
 
         targets = self._target_identities(pids)
-        scan = scan_deleted_regular_files(mountpoint, self.proc_root, only_logs=False)
+        scan = scan_deleted_regular_files(
+            mountpoint, self.proc_root, only_logs=False, ignore_pids=self._ignored_scan_pids()
+        )
         view = self._build_view(scan, pids, log_only=log_only)
         complete = bool(scan["complete"]) and all(t.get("start_time_ticks") is not None for t in targets)
         now = iso_now()
@@ -456,6 +563,59 @@ class DiskReclamationService:
         result["invalid"] = result.get("status") == "stale" or result.get("valid") is False
         result["assessment_url"] = f"/assessments/{record['id']}"
         result["recheck_url"] = f"/assessments/{record['id']}/recheck"
+        result["download_url"] = f"/assessments/{record['id']}/download"
+        result["downloads_url"] = f"/assessments/{record['id']}/downloads"
+
+        # Downloads are live-only: the stored estimate and its validity are
+        # never rewritten by a download.  These fields just show which logs
+        # are currently pinned open by a download descriptor.
+        with self._lock:
+            record_files = list(record.get("files") or [])
+        download_urls = {
+            file_record.get("file_key"): (
+                f"/assessments/{record['id']}/download"
+                f"?file_key={quote(str(file_record.get('file_key')), safe='')}"
+            )
+            for file_record in record_files
+        }
+        relevant_keys = {
+            file_record.get("file_key")
+            for file_record in record_files
+            if file_record.get("file_key") is not None
+        }
+        held_files = self._download_held_items(relevant_keys)
+        held_file_keys = {item["file_key"] for item in held_files}
+
+        # The recorded estimate (and its validity) is never rewritten by a
+        # download.  ``current_reclaimable_*`` is a separate live view that
+        # excludes logs a download descriptor is still pinning open.
+        current_counted = [
+            file_record
+            for file_record in record_files
+            if file_record.get("counted_in_estimate") and file_record.get("file_key") not in held_file_keys
+        ]
+        result["download_held_files"] = held_files
+        result["download_held_file_count"] = len(held_files)
+        result["current_reclaimable_bytes"] = sum(
+            file_record.get("allocated_bytes", 0) for file_record in current_counted
+        )
+        result["current_reclaimable_blocks_512"] = sum(
+            file_record.get("allocated_blocks_512", 0) for file_record in current_counted
+        )
+        result["current_reclaimable_file_count"] = len(current_counted)
+        result["excluded_from_current_reclaim"] = sorted(held_file_keys)
+        result["downloads"] = {
+            "held_file_count": len(held_files),
+            "held_files": held_files,
+            "held_file_keys": sorted(held_file_keys),
+            "download_session_count": sum(
+                item.get("download_session_count", 0) for item in held_files
+            ),
+            "sessions_url": result["downloads_url"],
+            "download_url_template": result["download_url"] + "?file_key={file_key}",
+            "file_download_urls": download_urls,
+            "current_reclaimable_bytes": result["current_reclaimable_bytes"],
+        }
         return result
 
     def get_record(self, assessment_id: str, *, live_check: bool = False) -> dict[str, Any]:
@@ -584,9 +744,18 @@ class DiskReclamationService:
                         }
                     )
 
-        # 2) Rescan all holders and allocations.
-        scan = scan_deleted_regular_files(snapshot["mountpoint"], root, only_logs=False)
-        current_view = self._build_view(scan, pids, log_only=log_only)
+        # 2) Rescan all holders and allocations.  The API's own download
+        # descriptors are excluded: they are bookkeeping for this service and
+        # must not register as new holders.
+        scan = scan_deleted_regular_files(
+            snapshot["mountpoint"], root, only_logs=False, ignore_pids=self._ignored_scan_pids()
+        )
+        current_view = self._build_view(
+            scan,
+            pids,
+            log_only=log_only,
+            extra_relevant_file_keys=set(snapshot.get("selected_file_keys", [])),
+        )
         current_files = {item["file_key"]: item for item in current_view["files"]}
         old_files: dict[str, dict[str, Any]] = snapshot["files"]
         error_pids = self._error_pids(scan)
@@ -793,6 +962,8 @@ class DiskReclamationService:
                 "estimated_reclaim_blocks_512": current_view["estimated_reclaim_blocks_512"],
                 "releasable_file_count": current_view["releasable_file_count"],
                 "outside_holders": current_view["outside_holders"],
+                "download_held_files": current_view["download_held_files"],
+                "download_held_file_count": current_view["download_held_file_count"],
                 "files": current_view["files"],
             },
         }
@@ -844,12 +1015,326 @@ class DiskReclamationService:
         return response
 
     # ------------------------------------------------------------------
+    # Deleted-log downloads
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_file_identifier(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, dict):
+            for key in ("file_key", "file", "path", "file_path", "display_path", "inode", "id"):
+                if value.get(key) is not None:
+                    return str(value[key]).strip()
+            return ""
+        if isinstance(value, bool):
+            return ""
+        return str(value).strip()
+
+    def resolve_download_file(self, record: dict[str, Any], identifier: Any) -> dict[str, Any]:
+        """Resolve the request's file identifier against the recorded files.
+
+        Accepts the recorded ``device:inode`` key, the deleted path, the base
+        filename, or ``inode:<number>``.  Anything that matches zero or several
+        files is refused with the concrete reason instead of guessing.
+        """
+        text = self._normalize_file_identifier(identifier)
+        if not text:
+            raise AssessmentError(
+                422,
+                "missing_file_identifier",
+                "请提供文件标识（file_key，例如 64768:12345；或日志路径/文件名）。",
+                {"assessment_id": record.get("id")},
+            )
+
+        files = list(record.get("files") or [])
+        if not files:
+            raise AssessmentError(
+                409,
+                "no_downloadable_files",
+                "该评估记录没有已删打开日志可供下载。",
+                {"assessment_id": record.get("id")},
+            )
+
+        def norm_path(value: str) -> str:
+            return os.path.normpath(os.path.abspath(value))
+
+        matches: list[dict[str, Any]] = []
+        match_basis = ""
+
+        exact_key = [item for item in files if item.get("file_key") == text]
+        if exact_key:
+            matches, match_basis = exact_key, "file_key"
+        else:
+            if text.startswith("inode:"):
+                try:
+                    wanted_inode = int(text.split(":", 1)[1])
+                except ValueError:
+                    wanted_inode = None
+                if wanted_inode is not None:
+                    matches = [item for item in files if item.get("inode") == wanted_inode]
+                    match_basis = "inode"
+            if not matches:
+                wanted_path = norm_path(text) if os.path.isabs(text) else None
+                path_matches = [
+                    item
+                    for item in files
+                    if wanted_path is not None and norm_path(item.get("display_path", "")) == wanted_path
+                ]
+                if path_matches:
+                    matches, match_basis = path_matches, "display_path"
+            if not matches:
+                basename_matches = [
+                    item for item in files if os.path.basename(item.get("display_path", "")) == text
+                ]
+                if basename_matches:
+                    matches, match_basis = basename_matches, "basename"
+
+        if not matches:
+            raise AssessmentError(
+                404,
+                "download_file_not_found",
+                f"评估记录中找不到文件标识 {text!r} 对应的已删日志；请使用记录 files[].file_key 或 display_path。",
+                {
+                    "assessment_id": record.get("id"),
+                    "file_identifier": text,
+                    "available_files": [
+                        {"file_key": item.get("file_key"), "display_path": item.get("display_path")}
+                        for item in files
+                    ],
+                },
+            )
+        if len(matches) > 1:
+            raise AssessmentError(
+                409,
+                "ambiguous_file_identifier",
+                (
+                    f"文件标识 {text!r} 同时匹配 {len(matches)} 个已删日志，无法确定要下载哪个；"
+                    "请改用完整的 file_key（device:inode）。"
+                ),
+                {
+                    "assessment_id": record.get("id"),
+                    "file_identifier": text,
+                    "match_basis": match_basis,
+                    "candidates": [
+                        {"file_key": item.get("file_key"), "display_path": item.get("display_path")}
+                        for item in matches
+                    ],
+                },
+            )
+
+        resolved = dict(matches[0])
+        resolved["match_basis"] = match_basis
+        return resolved
+
+    def parse_download_request(
+        self,
+        assessment_id: str | None,
+        payload: Any = None,
+        query: Any | None = None,
+    ) -> dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        query = query or {}
+
+        def first(*keys: str) -> Any:
+            for source in (body, query):
+                if hasattr(source, "get"):
+                    for key in keys:
+                        value = source.get(key)
+                        if value is not None and value != "":
+                            return value
+            return None
+
+        resolved_id = assessment_id or first(
+            "assessment_id", "assessmentId", "assessment", "id", "评估编号"
+        )
+        if not resolved_id:
+            raise AssessmentError(
+                422,
+                "missing_assessment_id",
+                "请提供评估编号 assessment_id。",
+            )
+
+        file_identifier = first(
+            "file_key",
+            "fileKey",
+            "file",
+            "file_identifier",
+            "fileIdentifier",
+            "path",
+            "file_path",
+            "display_path",
+            "inode",
+            "文件标识",
+        )
+        if not file_identifier:
+            raise AssessmentError(
+                422,
+                "missing_file_identifier",
+                "请提供文件标识 file_key（例如 64768:12345）或日志路径。",
+                {"assessment_id": str(resolved_id)},
+            )
+
+        raw_range = first(
+            "range",
+            "byte_range",
+            "byteRange",
+            "bytes",
+            "content_range",
+            "contentRange",
+            "字节范围",
+        )
+        if raw_range is None:
+            start = first("start", "offset", "start_byte", "startByte", "from", "起点")
+            end = first("end", "end_byte", "endByte", "to", "终点")
+            length = first("length", "bytes_count", "count", "长度")
+            if start is not None or end is not None or length is not None:
+                start_text = str(start).strip() if start is not None else ""
+                end_text = str(end).strip() if end is not None else ""
+                if length is not None:
+                    if start is None or str(start).strip() == "":
+                        raise AssessmentError(
+                            422,
+                            "missing_range_start",
+                            "按长度请求时必须同时提供起始字节 start。",
+                        )
+                    try:
+                        length_value = int(str(length).strip())
+                    except ValueError as exc:
+                        raise AssessmentError(
+                            422, "invalid_byte_range", f"字节长度无效：{length!r}"
+                        ) from exc
+                    if length_value <= 0:
+                        raise AssessmentError(422, "invalid_byte_range", "字节长度必须大于 0。")
+                    try:
+                        start_value = int(start_text)
+                    except ValueError as exc:
+                        raise AssessmentError(
+                            422, "invalid_byte_range", f"起始字节无效：{start!r}"
+                        ) from exc
+                    raw_range = f"{start_value}-{start_value + length_value - 1}"
+                elif start_text or end_text:
+                    raw_range = f"{start_text}-{end_text}"
+
+        return {
+            "assessment_id": str(resolved_id),
+            "file_identifier": file_identifier,
+            "byte_range": raw_range,
+        }
+
+    def start_download(
+        self,
+        assessment_id: str,
+        *,
+        file_identifier: Any,
+        byte_range: Any = None,
+    ) -> DownloadStreamingResponse:
+        """Open, verify, and start streaming a recorded deleted log.
+
+        Verification and opening happen before the response starts, so an
+        unusable source yields a normal JSON error with a reason.  Once the
+        response is streaming, the descriptor stays valid even if the original
+        holder exits, and is closed on completion, read failure, client
+        disconnect, or cancellation.
+        """
+        with self._lock:
+            record = self._records.get(assessment_id)
+        if record is None:
+            raise AssessmentError(404, "assessment_not_found", f"评估记录不存在：{assessment_id}")
+
+        file_record = self.resolve_download_file(record, file_identifier)
+        spec = parse_byte_range(byte_range)
+
+        source = open_verified_source(file_record, self.proc_root)
+        fd = source["fd"]
+        try:
+            start, end, explicit = resolve_byte_range(
+                spec,
+                source["total_size_at_open"],
+                display_path=file_record.get("display_path", ""),
+            )
+            fd_stat = os.fstat(fd)
+            session = self.downloads.open_session(
+                fd=fd,
+                assessment_id=assessment_id,
+                file_key=file_record["file_key"],
+                display_path=file_record.get("display_path", ""),
+                source_pid=source["pid"],
+                source_fd=source["source_fd"],
+                start=start,
+                end=end,
+                total_size_at_open=source["total_size_at_open"],
+                explicit_range=explicit,
+                allocated_bytes_at_open=int(fd_stat.st_blocks) * 512,
+                allocated_blocks_512_at_open=int(fd_stat.st_blocks),
+            )
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+        total = session.total_size_at_open
+        length = session.length
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(length),
+            "Content-Disposition": content_disposition(session.display_path),
+            "Accept-Ranges": "bytes",
+            "X-Assessment-Id": assessment_id,
+            "X-Download-Session-Id": session.id,
+            "X-File-Key": session.file_key,
+            "X-Total-Size-At-Open": str(total),
+            "X-Byte-Range": f"{session.start}-{session.end}" if length else "0--1",
+            "X-Explicit-Range": "true" if explicit else "false",
+            "Cache-Control": "no-store",
+        }
+        if explicit:
+            last = session.end if length else -1
+            headers["Content-Range"] = f"bytes {session.start}-{last}/{total}"
+        status_code = 206 if explicit else 200
+
+        return DownloadStreamingResponse(
+            self.downloads.stream(session.id),
+            release=lambda: self.downloads.release(session.id),
+            status_code=status_code,
+            headers=headers,
+        )
+
+    def list_download_sessions(self, assessment_id: str | None = None) -> dict[str, Any]:
+        if assessment_id is not None:
+            with self._lock:
+                if assessment_id not in self._records:
+                    raise AssessmentError(
+                        404, "assessment_not_found", f"评估记录不存在：{assessment_id}"
+                    )
+        sessions = [
+            session
+            for session in self.downloads.session_views()
+            if assessment_id is None or session["assessment_id"] == assessment_id
+        ]
+        active = [session for session in sessions if session["active"]]
+        return {
+            "downloads": sessions,
+            "sessions": sessions,
+            "count": len(sessions),
+            "active_count": len(active),
+            "download_held_files": self.downloads.active_groups(),
+        }
+
+    def get_download_session(self, session_id: str) -> dict[str, Any]:
+        session = self.downloads.require(session_id)
+        return {"download": session.to_dict(), "session": session.to_dict()}
+
+    # ------------------------------------------------------------------
     # Demo support
     # ------------------------------------------------------------------
     def demo_info(self) -> dict[str, Any]:
         mountpoint = os.environ.get("DEMO_MOUNTPOINT", "/var/log/demo")
         log_path = os.environ.get("DEMO_LOG_PATH", os.path.join(mountpoint, "shared-deleted.log"))
-        scan = scan_deleted_regular_files(mountpoint, self.proc_root, only_logs=False)
+        scan = scan_deleted_regular_files(
+            mountpoint, self.proc_root, only_logs=False, ignore_pids=self._ignored_scan_pids()
+        )
         matches = [
             file_record
             for file_record in scan.get("files", [])
@@ -857,6 +1342,7 @@ class DiskReclamationService:
             or os.path.basename(file_record["display_path"]) == os.path.basename(log_path)
         ]
         holder_pids = sorted({pid for file_record in matches for pid in file_record["holder_pids"]})
+        demo_file_key = matches[0]["file_key"] if matches else None
 
         env_pids: list[int] = []
         for env_name in ("DEMO_HOLDER_1_PID", "DEMO_HOLDER_2_PID"):
@@ -866,6 +1352,25 @@ class DiskReclamationService:
                 identity = read_pid_identity(pid, self.proc_root, read_boot_id(self.proc_root))
                 if not identity.is_terminated:
                     env_pids.append(pid)
+
+        example_curl = (
+            f"curl -sS -X POST http://127.0.0.1:8000/assessments "
+            f"-H 'Content-Type: application/json' "
+            f"-d '{{\"mountpoint\":\"{mountpoint}\",\"restart_pids\":{holder_pids or env_pids}}}'"
+        )
+        download_example = None
+        if demo_file_key:
+            download_example = {
+                "file_key": demo_file_key,
+                "download_url": (
+                    f"/assessments/{{assessment_id}}/download"
+                    f"?file_key={quote(demo_file_key, safe='')}"
+                ),
+                "example_curl": (
+                    f"curl -sS -OJ 'http://127.0.0.1:8000/assessments/{{assessment_id}}/download"
+                    f"?file_key={quote(demo_file_key, safe='')}'"
+                ),
+            }
 
         return {
             "demo": True,
@@ -881,9 +1386,6 @@ class DiskReclamationService:
                 "mountpoint": mountpoint,
                 "restart_pids": holder_pids or env_pids,
             },
-            "example_curl": (
-                f"curl -sS -X POST http://127.0.0.1:8000/assessments "
-                f"-H 'Content-Type: application/json' "
-                f"-d '{{\"mountpoint\":\"{mountpoint}\",\"restart_pids\":{holder_pids or env_pids}}}'"
-            ),
+            "example_curl": example_curl,
+            "download_example": download_example,
         }

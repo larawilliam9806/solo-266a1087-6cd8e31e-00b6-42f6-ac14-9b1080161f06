@@ -94,6 +94,61 @@ curl -sS -X POST http://127.0.0.1:8000/assessments \
 - `files[].outside_holders`
 - 顶层 `outside_holders`
 
+## 重启前留取已删日志（下载 API）
+
+值班员可以在重启前，把记录里仍在打开着的已删日志按字节范围流式下载留档。
+
+```bash
+ASSESSMENT_ID=asmt_...
+FILE_KEY=64768:12345
+
+# 整个文件
+curl -sS -OJ "http://127.0.0.1:8000/assessments/${ASSESSMENT_ID}/download?file_key=${FILE_KEY}"
+
+# 分段：前 1 MiB
+curl -sS -o part0.bin \
+  "http://127.0.0.1:8000/assessments/${ASSESSMENT_ID}/download?file_key=${FILE_KEY}&byte_range=bytes=0-1048575"
+
+# 或用标准 HTTP Range
+curl -sS -r 1048576-2097151 -o part1.bin \
+  "http://127.0.0.1:8000/assessments/${ASSESSMENT_ID}/download?file_key=${FILE_KEY}"
+```
+
+也可以用 POST 提交：
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/download" \
+  -H 'Content-Type: application/json' \
+  -d '{"assessment_id":"asmt_...","file_key":"64768:12345","start":0,"length":1048576}' \
+  -o part.bin
+```
+
+请求字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `assessment_id` | 评估编号；也可放在路径 `/assessments/{id}/download` |
+| `file_key` | 文件标识：优先使用记录里的 `device:inode`；也接受 `display_path`、唯一文件名、`inode:12345` |
+| `byte_range` / `range` / `bytes` | `bytes=start-end`、`start-`、`-suffix`；也接受 `start` + `end` 或 `start` + `length` |
+
+行为保证：
+
+- **先核实再下载**：按评估记录核对持有进程的 `start_time_ticks`/boot ID（防 PID 复用）、FD 所指文件的 `device:inode`，确认文件已删除（`nlink=0`）且仍为常规文件。
+- **只处理追加式日志**：读取 `/proc/<pid>/fdinfo/<fd>` 的 `flags`，必须带 `O_APPEND`；偏移可能被覆盖写入的文件会被拒绝并说明原因。
+- **范围以打开时长度为准**：打开 FD 时取 `f_stat.st_size` 固定为本会话上限；`end` 越界、后缀过长、起点超出都会返回 `416 byte_range_out_of_bounds` 并说明原因，不会悄悄截断。空文件返回 `Content-Length: 0`。
+- **认不准就拒绝**：找不到文件、标识匹配多个文件、持有者已退出/被复用、无法读取 FD 或打开标志时返回 `404`/`409` 及中文原因与 `details.attempts`。
+- **分段返回，内存有界**：服务端按固定块（默认 64 KiB，可用 `DOWNLOAD_CHUNK_SIZE` 调整，上限 1 MiB）用 `pread` 顺序读取并流式发送；单次下载内存不随范围大小增长，磁盘上不产生副本。
+- **原进程退出后仍可读完**：响应开始前已单独打开只读 FD；即使读写进程随后退出，已开始的下载仍能读到打开时的完整长度。
+- **不阻塞评估**：评估创建与复查不受下载影响，下载也不会改写原始估计或其有效性。
+- **实时结果单列**：被下载占住的日志出现在 `download_held_files`（及 `downloads.held_files`）中，`counted_in_estimate=false`，原因 `held_by_download_session`；即使其他持有者都已退出，它们仍会列在那里，因为句柄未关闭前空间不会释放。实时评估另给出 `current_reclaimable_bytes`/`current_reclaimable_blocks_512`/`current_reclaimable_file_count`，以及 `excluded_from_current_reclaim`，仅扣掉这些日志；记录里的原估计与 `valid` 保持不变，复查的 `current_estimate` 同样把该文件标为未计入。
+- **句柄必释放**：下载完成、读取失败、客户端断开或响应取消时释放本次持有的 FD（幂等）。可用 `GET /downloads`、`GET /assessments/{id}/downloads`、`GET /downloads/{session_id}` 查看会话状态与已发送字节数。
+
+下载响应头包含 `X-Download-Session-Id`、`X-File-Key`、`X-Total-Size-At-Open`、`X-Byte-Range`；显式范围返回 `206` 与 `Content-Range`，整文件返回 `200`。
+
+下载只读取已删除 inode 的当前内容；它不改变文件本身，也不代表日志在重启后还能从磁盘路径恢复。
+
+> 部署提示：评估/复查扫描会忽略 API 自身进程的 FD，这样下载句柄不会被当成新的持有者。默认 compose 为单 worker 部署；若自行以多 worker 运行，其他 worker 的下载句柄可能被当作持有者，请保持单进程或按需调整扫描忽略规则。
+
 ## 复查与失效
 
 创建评估后，进程正常运行时可反复复查：
@@ -203,6 +258,10 @@ curl -sS -X POST \
 | `GET /assessments/{id}` | 获取记录；默认实时检查，`?live=false` 读取快照状态 |
 | `POST/GET /assessments/{id}/recheck` | 复查并比较原快照 |
 | `POST/GET /assessments/{id}/review` | recheck 别名 |
+| `GET/POST /assessments/{id}/download` | 流式下载记录中的已删日志（支持字节范围） |
+| `GET/POST /download` | 通过 body/query 提供评估编号与文件标识的下载别名 |
+| `GET /assessments/{id}/downloads` | 查看该评估相关的下载会话 |
+| `GET /downloads` / `GET /downloads/{session_id}` | 查看全部下载会话及其状态 |
 | `POST/GET /evaluate` | 创建评估的通用别名 |
 | `GET /demo` | 发现演示日志、挂载点和两个持有者 PID |
 | `GET /healthz` | 健康检查 |

@@ -238,6 +238,7 @@ def _scan_once(
     proc_root: str = "/proc",
     *,
     only_logs: bool = False,
+    ignore_pids: set[int] | None = None,
 ) -> dict[str, Any]:
     """
     Enumerate deleted regular files still referenced by /proc/<pid>/fd.
@@ -245,7 +246,13 @@ def _scan_once(
     ``complete`` is false if any process or FD cannot be inspected enough to
     prove that all holders were found.  Callers must treat that as "unable to
     confirm" rather than as a zero-holder result.
+
+    ``ignore_pids`` excludes the assessment service's own process.  A download
+    session necessarily keeps its own descriptor open on the deleted log; that
+    descriptor is service bookkeeping, not an application holder, so counting
+    it as a new holder would invalidate otherwise-valid assessments.
     """
+    ignored = {int(pid) for pid in (ignore_pids or set())}
     target_path = os.path.realpath(os.path.abspath(os.path.expanduser(mountpoint)))
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -289,6 +296,9 @@ def _scan_once(
         }
 
     for pid in pids:
+        if pid in ignored:
+            continue
+
         identity = read_pid_identity(pid, proc_root, boot_id)
         if not identity.exists:
             complete = False
@@ -531,18 +541,21 @@ def scan_deleted_regular_files(
     *,
     only_logs: bool = False,
     max_attempts: int = 3,
+    ignore_pids: set[int] | None = None,
 ) -> dict[str, Any]:
     """Scan with short retries when unrelated processes exit during traversal.
 
     Permission and identity errors are not retried away.  A PID disappearing
     between listdir and scanning is a traversal race; repeating the pass gives
     a stable point-in-time result unless process churn continues.
+
+    ``ignore_pids`` is passed through to each pass; see ``_scan_once``.
     """
     attempts = max(1, max_attempts)
     last_result: dict[str, Any] | None = None
 
     for attempt in range(1, attempts + 1):
-        result = _scan_once(mountpoint, proc_root, only_logs=only_logs)
+        result = _scan_once(mountpoint, proc_root, only_logs=only_logs, ignore_pids=ignore_pids)
         transient = any(error.get("code") == "pid_exited_during_scan" for error in result.get("errors", []))
         if not transient or attempt == attempts:
             if transient and attempt == attempts:

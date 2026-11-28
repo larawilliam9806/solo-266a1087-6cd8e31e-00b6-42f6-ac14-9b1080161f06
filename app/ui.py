@@ -143,7 +143,8 @@ function renderAssessment(d) {
       <dt>512B 块数</dt><dd>${d.estimated_reclaim_blocks_512 ?? '无法确认'}</dd>
       <dt>计入文件数 / 已删常规文件数</dt><dd>${d.releasable_file_count ?? '-'} / ${d.deleted_regular_file_count ?? '-'}</dd>
     </dl>`;
-  renderFiles(d.files || []);
+  renderFiles(d.files || [], d.id);
+  renderDownloadHeld(d.download_held_files || []);
 }
 
 function renderRecheck(d) {
@@ -157,15 +158,37 @@ function renderRecheck(d) {
     <p>评估 ID：<code>${d.assessment_id}</code>；原预计释放量：<strong>${fmtBytes(d.original_estimate?.estimated_reclaim_bytes)}</strong></p>
     ${reasons.length ? `<ul>${reasons.map(x => `<li><code>${x.code}</code>${x.pid ? ` PID ${x.pid}` : ''}${x.display_path ? ` <code>${x.display_path}</code>` : ''} — ${x.message}</li>`).join('')}</ul>` : '<p>未发现变化。</p>'}
     <h3>当前扫描预计</h3><p>${fmtBytes(d.current_estimate?.estimated_reclaim_bytes)}</p>`;
-  renderFiles(d.current_estimate?.files || d.original_estimate?.files || []);
+  renderFiles(d.current_estimate?.files || d.original_estimate?.files || [], d.assessment_id);
+  renderDownloadHeld(d.current_estimate?.download_held_files || []);
 }
 
-function renderFiles(files) {
+function renderDownloadHeld(files) {
+  if (!files.length) return;
+  const el = document.getElementById('files');
+  el.hidden = false;
+  el.insertAdjacentHTML('beforeend', `<h3>当前被下载占住（暂不计入可回收量）</h3>
+    <table><thead><tr><th>文件</th><th>会话数</th><th>来源 PID</th><th>说明</th></tr></thead><tbody>
+    ${files.map(f => `<tr>
+      <td><code>${f.display_path}</code><br/><span class="muted">${f.file_key}</span></td>
+      <td>${f.download_session_count}</td>
+      <td>${(f.source_pids||[]).join(', ') || '—'}</td>
+      <td>${f.message || '下载句柄关闭前空间不会释放。'}</td>
+    </tr>`).join('')}
+    </tbody></table>`);
+}
+
+function downloadFile(fileKey) {
+  if (!assessmentId || !fileKey) return;
+  const url = `/assessments/${assessmentId}/download?file_key=${encodeURIComponent(fileKey)}`;
+  window.location.href = url;
+}
+
+function renderFiles(files, id) {
   const el = document.getElementById('files');
   el.hidden = false;
   if (!files.length) { el.innerHTML = '<h2>文件</h2><p>没有匹配的已删常规日志/文件。</p>'; return; }
   el.innerHTML = `<h2>文件与持有者</h2><table><thead><tr>
-    <th>文件</th><th>分配块/字节</th><th>持有者 PID</th><th>名单外 PID</th><th>计入估计</th><th>原因</th>
+    <th>文件</th><th>分配块/字节</th><th>持有者 PID</th><th>名单外 PID</th><th>计入估计</th><th>原因</th><th>留取</th>
   </tr></thead><tbody>
   ${files.map(f => `<tr>
     <td><code>${f.display_path}</code><br/><span class="muted">${f.file_key}</span></td>
@@ -174,6 +197,7 @@ function renderFiles(files) {
     <td>${(f.outside_restart_pids||[]).join(', ') || '—'}</td>
     <td>${f.counted_in_estimate ? '✅' : '❌'}</td>
     <td>${(f.not_counted_reasons||[]).join('<br/>') || '—'}</td>
+    <td>${id ? `<button onclick="downloadFile('${f.file_key}')">下载</button>` : '—'}</td>
   </tr>`).join('')}
   </tbody></table>`;
 }
